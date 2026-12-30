@@ -18,7 +18,9 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - run: pip install pyinstaller
-      - run: python -m unittest discover -s tests -v
+      # 用例全过后进程曾在 runner 上挂起不退出（本地正常），套件跑完
+      # 按结果强制退出，测试仍是打包门禁，失败照样红。
+      - run: python -c "import unittest,sys,os; r=unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.discover('tests')); sys.stdout.flush(); sys.stderr.flush(); os._exit(0 if r.wasSuccessful() else 1)"
       - run: python build.py
       - uses: actions/upload-artifact@v4
         with:
