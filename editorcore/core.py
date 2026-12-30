@@ -38,6 +38,22 @@ COMMANDS = [
     ("减小字号", "font_smaller", "Ctrl+-"), ("最近文件", "recent_files", ""),
     ("跳转到行", "goto_line", "Ctrl+G"), ("全选", "select_all", "Ctrl+A"),
     ("符号列表", "symbols", "Ctrl+Shift+O"), ("文件夹内替换", "replace_folder", ""),
+    ("复制当前行", "duplicate_line", "Ctrl+Shift+D"), ("删除当前行", "delete_line", "Ctrl+Shift+K"),
+    ("上移行", "move_line_up", "Alt+↑"), ("下移行", "move_line_down", "Alt+↓"),
+    ("切换行注释", "toggle_comment", "Ctrl+/"), ("合并下一行", "join_lines", "Ctrl+J"),
+    ("选中行排序", "sort_lines", ""), ("选中行去重", "dedupe_lines", ""),
+    ("清理行尾空格与文末空行", "tidy_text", ""),
+    ("切换书签", "toggle_bookmark", "Ctrl+F2"), ("下一个书签", "next_bookmark", "F2"),
+    ("上一个书签", "prev_bookmark", "Shift+F2"),
+    ("选中下一个同词（单选区版）", "select_next_word", "Ctrl+D"),
+    ("折叠当前块", "fold_current", "Ctrl+Shift+["),
+    ("展开当前块", "unfold_current", "Ctrl+Shift+]"),
+    ("全部折叠", "fold_all", ""), ("全部展开", "unfold_all", ""),
+    ("折叠到层级 1", "fold_level_1", ""), ("折叠到层级 2", "fold_level_2", ""),
+    ("折叠到层级 3", "fold_level_3", ""),
+    ("只折叠 #region 标记区", "fold_regions", ""),
+    ("只展开 #region 标记区", "unfold_regions", ""),
+    ("粘性滚动开/关（Sticky Scroll）", "toggle_sticky", ""),
 ]
 
 
@@ -433,6 +449,619 @@ def replace_in_folder(root, query, replacement, case_sensitive=False, regex=Fals
             doc = Document(path=fp, text=new, encoding=encoding)
             save_file(doc)
     return {"files": files, "total": total, "applied": bool(apply)}
+
+
+
+def sticky_context(text: str, line: int, language: str = "text", max_lines: int = 5):
+    """粘性上下文（学 VS Code Sticky Scroll）：光标所在嵌套作用域的标题行链，外层在前。
+    基于符号（类/函数/标题）层级栈；max_lines 截断时保留最内层（VS Code 默认 5）。"""
+    if max_lines < 1:
+        raise ValueError("max_lines 至少为 1")
+    lines = text.splitlines()
+    line = max(1, min(line, max(1, len(lines))))
+    stack = []
+    for sym in extract_symbols(text, language):
+        if sym.line >= line:
+            break
+        while stack and stack[-1].level >= sym.level:
+            stack.pop()
+        stack.append(sym)
+    # 若光标已回到顶层（当前行无缩进且非空、非标题本身），作用域已结束
+    cur = lines[line - 1] if lines else ""
+    if language == "python" and cur.strip() and not cur[:1].isspace():
+        stack = []
+    return [{"line": x.line, "kind": x.kind, "name": x.name,
+             "text": lines[x.line - 1].strip()} for x in stack[-max_lines:]]
+
+
+def truncate_label(text: str, max_chars: int = 60) -> str:
+    """粘性栏标签截断：超长行截到 max_chars 并加 …，不撑宽窗口。"""
+    text = " ".join(str(text).split())
+    if max_chars < 2:
+        raise ValueError("max_chars 至少为 2")
+    return text if len(text) <= max_chars else text[:max_chars - 1].rstrip() + "…"
+
+
+def sticky_bar_items(text: str, line: int, language: str = "text",
+                     enabled: bool = True, max_lines: int = 5, max_label: int = 60):
+    """GUI 粘性作用域栏条目（学 VS Code Sticky Scroll，只学思路自写）：
+    外层在前、最多 max_lines 层保留最内层（与 sticky_context 同口径）；
+    关闭开关或顶层/无作用域时返回 []，GUI 据此隐藏栏、不占高度。"""
+    if not enabled:
+        return []
+    return [{"line": c["line"], "kind": c["kind"], "name": c["name"],
+             "label": truncate_label(c["text"], max_label), "depth": i}
+            for i, c in enumerate(sticky_context(text, line, language, max_lines))]
+
+
+# ---------------- 行操作 / 注释 / 书签 / 会话（Sublime/HBuilderX/VS Code/Notepad++ 思路自写） ----------------
+COMMENT_PREFIX = {"python": "#", "shell": "#", "yaml": "#", "toml": "#",
+                  "javascript": "//", "c": "//", "cpp": "//", "java": "//", "css": "//"}
+
+def _split_lines(text):
+    trailing = text.endswith("\n")
+    lines = text.split("\n")
+    if trailing:
+        lines.pop()
+    return lines or [""], trailing
+
+def _join_lines(lines, trailing):
+    return "\n".join(lines) + ("\n" if trailing else "")
+
+def _clamp_range(lines, start, end):
+    start = max(1, min(start, len(lines))); end = max(start, min(end, len(lines)))
+    return start, end
+
+def duplicate_lines(text, start, end=None):
+    lines, tr = _split_lines(text); start, end = _clamp_range(lines, start, end or start)
+    block = lines[start-1:end]; lines[end:end] = block
+    return _join_lines(lines, tr), start + len(block), end + len(block)
+
+def delete_lines(text, start, end=None):
+    lines, tr = _split_lines(text); start, end = _clamp_range(lines, start, end or start)
+    del lines[start-1:end]
+    if not lines: lines = [""]
+    return _join_lines(lines, tr), min(start, len(lines)), min(start, len(lines))
+
+def move_lines(text, start, end, delta):
+    lines, tr = _split_lines(text); start, end = _clamp_range(lines, start, end or start)
+    if delta < 0 and start == 1 or delta > 0 and end == len(lines) or delta == 0:
+        return text, start, end
+    block = lines[start-1:end]; rest = lines[:start-1] + lines[end:]
+    at = start - 1 + (1 if delta > 0 else -1)
+    rest[at:at] = block
+    return _join_lines(rest, tr), at + 1, at + len(block)
+
+def toggle_comment(text, start, end, language="text"):
+    prefix = COMMENT_PREFIX.get(language)
+    if not prefix:
+        return text, start, end
+    lines, tr = _split_lines(text); start, end = _clamp_range(lines, start, end or start)
+    block = [l for l in lines[start-1:end] if l.strip()]
+    uncomment = bool(block) and all(l.lstrip().startswith(prefix) for l in block)
+    for i in range(start-1, end):
+        if not lines[i].strip():
+            continue
+        indent = lines[i][:len(lines[i]) - len(lines[i].lstrip())]
+        body = lines[i][len(indent):]
+        if uncomment:
+            body = body[len(prefix):]
+            if body.startswith(" "): body = body[1:]
+            lines[i] = indent + body
+        else:
+            lines[i] = f"{indent}{prefix} {body}"
+    return _join_lines(lines, tr), start, end
+
+def join_lines(text, start, end=None):
+    lines, tr = _split_lines(text); start, end = _clamp_range(lines, start, end or start)
+    end = min(len(lines), max(end, start + 1)) if start < len(lines) else start
+    if end == start:
+        return text, start, end
+    joined = " ".join(l.strip() for l in lines[start-1:end] if l.strip())
+    indent = lines[start-1][:len(lines[start-1]) - len(lines[start-1].lstrip())]
+    lines[start-1:end] = [indent + joined]
+    return _join_lines(lines, tr), start, start
+
+def sort_lines(text, start, end, case_sensitive=False, reverse=False):
+    lines, tr = _split_lines(text); start, end = _clamp_range(lines, start, end or start)
+    key = None if case_sensitive else str.lower
+    lines[start-1:end] = sorted(lines[start-1:end], key=key, reverse=reverse)
+    return _join_lines(lines, tr), start, end
+
+def dedupe_lines(text, start, end):
+    lines, tr = _split_lines(text); start, end = _clamp_range(lines, start, end or start)
+    seen, kept = set(), []
+    for l in lines[start-1:end]:
+        if l not in seen:
+            seen.add(l); kept.append(l)
+    lines[start-1:end] = kept
+    return _join_lines(lines, tr), start, start + len(kept) - 1
+
+def tidy_text(text, trim_trailing=True, final_newline=True):
+    """VS Code files.trimTrailingWhitespace/insertFinalNewline/trimFinalNewlines 思路。"""
+    lines = text.split("\n")
+    if trim_trailing:
+        lines = [l.rstrip(" \t\r") for l in lines]
+    while lines and lines[-1] == "":
+        lines.pop()
+    out = "\n".join(lines)
+    if out and final_newline:
+        out += "\n"
+    return out
+
+@dataclass
+class Bookmarks:
+    lines: set = field(default_factory=set)
+    def toggle(self, line):
+        line = int(line)
+        self.lines.discard(line) if line in self.lines else self.lines.add(line)
+        return line in self.lines
+    def next(self, line):
+        after = sorted(x for x in self.lines if x > line)
+        return after[0] if after else (min(self.lines) if self.lines else None)
+    def prev(self, line):
+        before = sorted(x for x in self.lines if x < line)
+        return before[-1] if before else (max(self.lines) if self.lines else None)
+    def clear(self): self.lines.clear()
+
+def save_session(cfg_path, tabs, active=0, folder=None, settings=None):
+    """会话恢复（Notepad++ remember session / VS Code hot-exit 的克制版）：只存已保存文件路径+光标，不存未保存内容。
+    settings 为可选开关字典（如 {"sticky_scroll": True}），旧会话无此键时按默认开处理。"""
+    data = {"folder": folder, "active": int(active),
+            "settings": dict(settings) if isinstance(settings, dict) else {},
+            "tabs": [{"path": t["path"], "line": int(t.get("line", 1)), "col": int(t.get("col", 1))}
+                     for t in tabs if t.get("path")]}
+    p = Path(cfg_path); p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    return data
+
+def load_session(cfg_path):
+    try:
+        data = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+        tabs = [t for t in data.get("tabs", []) if Path(t.get("path", "")).is_file()]
+        return {"folder": data.get("folder") if data.get("folder") and Path(data["folder"]).is_dir() else None,
+                "active": max(0, min(int(data.get("active", 0)), len(tabs) - 1)) if tabs else 0,
+                "settings": data.get("settings") if isinstance(data.get("settings"), dict) else {},
+                "tabs": tabs}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {"folder": None, "active": 0, "tabs": [], "settings": {}}
+
+# ---------------- 多选区 / 同词多选（VS Code Ctrl+D / Sublime / Editora 思路自写） ----------------
+# 口径明示：默认整词（whole_word=True，cat 不选 category 里的 cat）+ 大小写敏感
+# （case_sensitive=True，与 find_all 的默认不敏感不同）；字面子串模式 whole_word=False。
+# 选区为 (start, end) 字符偏移列表，顺序=添加顺序（最后一个=最近添加，供跳过/撤销）；
+# normalize_selections 负责排序+去重+相交合并，apply_to_selections 内部先规范化。
+
+def _is_word_char(ch):
+    return ch == "_" or ch.isalnum()
+
+
+def word_at(text: str, pos: int):
+    """光标处单词 (start, end, word)；光标在词内或紧贴词尾都算，不在词上返回 None。"""
+    pos = max(0, min(pos, len(text)))
+    anchor = pos if pos < len(text) and _is_word_char(text[pos]) else pos - 1
+    if anchor < 0 or not _is_word_char(text[anchor]):
+        return None
+    s = anchor
+    while s > 0 and _is_word_char(text[s - 1]):
+        s -= 1
+    e = anchor + 1
+    while e < len(text) and _is_word_char(text[e]):
+        e += 1
+    return s, e, text[s:e]
+
+
+def find_occurrences(text: str, query: str, whole_word: bool = True,
+                     case_sensitive: bool = True):
+    """全部出现位置 [(start,end)]，不重叠、从左到右。空 query 返回 []。
+    整词：query 首/尾为词字符时该侧前后不得再是词字符（Unicode 字母数字+下划线）；
+    字面（whole_word=False）：子串匹配，cat 会命中 category 内的 cat。"""
+    if not query:
+        return []
+    pat = re.escape(query)
+    if whole_word:
+        if _is_word_char(query[0]):
+            pat = r"(?<!\w)" + pat
+        if _is_word_char(query[-1]):
+            pat = pat + r"(?!\w)"
+    flags = 0 if case_sensitive else re.IGNORECASE
+    return [(m.start(), m.end()) for m in re.finditer(pat, text, flags)]
+
+
+def normalize_selections(selections, text_len=None):
+    """排序 + 去重 + 相交合并（Editora：选区相交合并）。仅严格相交/包含/同点零宽合并；
+    首尾相接的两个非空选区不合并（各自替换语义不同）。越界/倒置抛 ValueError。"""
+    items = []
+    for sel in selections or []:
+        s, e = int(sel[0]), int(sel[1])
+        if s < 0 or e < s or (text_len is not None and e > text_len):
+            raise ValueError(f"非法选区 {(s, e)}（文本长 {text_len}）")
+        items.append((s, e))
+    out = []
+    for s, e in sorted(items):
+        if out:
+            ps, pe = out[-1]
+            if s < pe or (s == pe and (ps == pe or s == e)):
+                out[-1] = (ps, max(pe, e))
+                continue
+        out.append((s, e))
+    return out
+
+
+def _mergeable(a, b):
+    return len(normalize_selections([a, b])) == 1
+
+
+def _dedupe_preserve(selections):
+    """按添加顺序去重：与已保留选区相交/重复的丢弃（保留最近添加在末尾的顺序语义）。"""
+    kept = []
+    for sel in selections or []:
+        s, e = int(sel[0]), int(sel[1])
+        if s < 0 or e < s:
+            raise ValueError(f"非法选区 {(s, e)}")
+        if not any(_mergeable((s, e), k) for k in kept):
+            kept.append((s, e))
+    return kept
+
+
+def _resolve_occurrences(text, selections, query, whole_word, case_sensitive, cursor):
+    """定 query 与出现列表。query=None 时：从最近选区文本推导（零宽选区取光标处词），
+    无选区取 cursor 处词。推导出的选区若不是整词出现（如只选了半个词），自动退字面口径，
+    免得整词模式下连自己都匹配不上。返回 (query或None, occurrences)。"""
+    if query is not None:
+        return query, find_occurrences(text, query, whole_word, case_sensitive)
+    anchor = None
+    if selections:
+        s, e = selections[-1]
+        if e > s:
+            anchor = (s, e)
+            query = text[s:e]
+        else:
+            w = word_at(text, s)
+            if w:
+                anchor, query = (w[0], w[1]), w[2]
+    if query is None:
+        w = word_at(text, cursor)
+        if not w:
+            return None, []
+        anchor, query = (w[0], w[1]), w[2]
+    occ = find_occurrences(text, query, whole_word, case_sensitive)
+    if whole_word and anchor not in occ:
+        literal = find_occurrences(text, query, False, case_sensitive)
+        if anchor in literal:
+            occ = literal
+    return query, occ
+
+
+def select_next_occurrence(text, selections=None, query=None, whole_word=True,
+                           case_sensitive=True, cursor=0):
+    """逐个添加下一个同词（VS Code/Sublime Ctrl+D）：从最近选区之后找，文末回绕文首；
+    已选/相交的跳过；全部已选则原样返回。无选区时先选光标处词（或 query 在 cursor 处的出现）。"""
+    existing = _dedupe_preserve(selections)
+    _q, occ = _resolve_occurrences(text, existing, query, whole_word, case_sensitive, cursor)
+    if not occ:
+        return existing
+    if existing:
+        after = existing[-1][1]
+        ordered = [o for o in occ if o[0] >= after] + [o for o in occ if o[0] < after]
+    else:
+        ordered = [o for o in occ if o[1] > cursor] + [o for o in occ if o[1] <= cursor]
+    for cand in ordered:
+        if not any(_mergeable(cand, k) for k in existing):
+            return existing + [cand]
+    return existing
+
+
+def skip_occurrence(text, selections, query=None, whole_word=True, case_sensitive=True):
+    """跳过当前候选（VS Code Ctrl+K Ctrl+D / Sublime 同键）：把最近添加的选区换成其后
+    下一个未选出现（回绕）；没有其他出现可换时原样返回，不把唯一选区跳没。"""
+    existing = _dedupe_preserve(selections)
+    if not existing:
+        return []
+    _q, occ = _resolve_occurrences(text, existing, query, whole_word, case_sensitive,
+                                   existing[-1][0])
+    current, rest = existing[-1], existing[:-1]
+    ordered = [o for o in occ if o[0] >= current[1]] + [o for o in occ if o[0] < current[1]]
+    for cand in ordered:
+        if cand != current and not any(_mergeable(cand, k) for k in rest):
+            return rest + [cand]
+    return existing
+
+
+def select_all_occurrences(text, query=None, selections=None, whole_word=True,
+                           case_sensitive=True, cursor=0):
+    """全选所有同词（VS Code Ctrl+Shift+L / Sublime Alt+F3），按文档顺序返回；无命中返回 []。"""
+    existing = _dedupe_preserve(selections)
+    _q, occ = _resolve_occurrences(text, existing, query, whole_word, case_sensitive, cursor)
+    return list(occ)
+
+
+def remove_last_selection(selections):
+    """撤销最近添加的选区（Editora 撤销最近光标）；空列表返回 []。"""
+    return _dedupe_preserve(selections)[:-1]
+
+
+def apply_to_selections(text, selections, replacement):
+    """在多选区同时替换/插入（零宽选区=插入点），正确处理长度变化的偏移。
+    replacement 为字符串，或 callable(旧文本, 序号)->字符串（逐选区变换）。
+    先规范化（排序/去重/相交合并）；返回 (新文本, 新选区)，新选区覆盖各处替换结果。"""
+    sels = normalize_selections(selections, text_len=len(text))
+    out, new_sels, last, offset = [], [], 0, 0
+    for i, (s, e) in enumerate(sels):
+        repl = replacement(text[s:e], i) if callable(replacement) else replacement
+        if not isinstance(repl, str):
+            raise TypeError("replacement 必须是字符串或返回字符串的 callable")
+        out.append(text[last:s]); out.append(repl)
+        new_sels.append((s + offset, s + offset + len(repl)))
+        offset += len(repl) - (e - s)
+        last = e
+    out.append(text[last:])
+    return "".join(out), new_sels
+
+
+# ---------------- 代码折叠（学 VS Code：缩进兜底 + #region 标记） ----------------
+class FoldRanges(list):
+    """折叠区列表（list 子类），附带 warnings：未闭合 region / 多余 endregion 明示。
+    VS Code 对未闭合 region 静默忽略；我们不产生折叠区但把行号警告带出来。"""
+    def __init__(self, ranges=(), warnings=()):
+        super().__init__(ranges)
+        self.warnings = list(warnings)
+
+
+# #region / //#region / /* #region */ / <!-- #region -->（含 #endregion）
+_REGION_RE = re.compile(
+    r"^\s*(?://|/\*|<!--|--|#)?\s*#(endregion|region)\b\s*(.*?)\s*(?:\*/|-->)?\s*$")
+
+
+def _indent_width(line, tab_width):
+    expanded = line.expandtabs(tab_width)
+    return len(expanded) - len(expanded.lstrip(" "))
+
+
+def fold_ranges(text: str, tab_width: int = 4):
+    """代码折叠区（行号 1 起，与 sticky_context 一致），返回 FoldRanges（list+ .warnings）。
+
+    缩进折叠（VS Code 无语法折叠时的兜底）：某非空行后跟更深缩进的非空行，
+    则该行起折叠区，结束于回到同级/更浅缩进那行之前的最后一行；空行不打断
+    （内部空行归入折叠区）。tab 按 tab_width 展开计宽。
+    region 折叠：#region/#endregion、//#region、/*#region*/、<!-- #region -->
+    等写法（带名称），折叠区含 endregion 行本身；未闭合 region 不产生折叠区
+    并在 .warnings 明示行号，多余 endregion 同样警告。region 起始行与缩进
+    折叠区重合时只保留 region（有名优先）。
+    每项 {start, end, level, kind:'indent'|'region', name, preview}，
+    level 为嵌套深度（1 起，含 region 与缩进的混合嵌套）。
+    非语法感知：字符串/注释里行首的 #region 也会被识别（诚实短板）。
+    """
+    if tab_width < 1:
+        raise ValueError("tab_width 至少为 1")
+    lines = text.splitlines()
+    indents = [None if not ln.strip() else _indent_width(ln, tab_width) for ln in lines]
+    ranges, warnings = [], []
+    # region 标记（栈配对，支持嵌套）
+    stack = []  # (start_line, name)
+    region_starts = set()
+    for i, ln in enumerate(lines, 1):
+        m = _REGION_RE.match(ln)
+        if not m:
+            continue
+        name = re.sub(r"(?:\*/|-->)\s*$", "", m.group(2)).strip()
+        if m.group(1) == "region":
+            stack.append((i, name))
+        elif stack:
+            start, rname = stack.pop()
+            region_starts.add(start)
+            ranges.append({"start": start, "end": i, "kind": "region",
+                           "name": rname, "preview": lines[start - 1].strip()[:120]})
+        else:
+            warnings.append({"line": i, "kind": "unmatched_endregion",
+                             "message": f"第{i}行 #endregion 没有对应的 #region，已忽略"})
+    for start, rname in stack:
+        warnings.append({"line": start, "kind": "unclosed_region",
+                         "message": f"第{start}行 #region"
+                                    + (f"「{rname}」" if rname else "")
+                                    + " 未闭合（缺 #endregion），不产生折叠区"})
+    warnings.sort(key=lambda w: w["line"])
+    # 缩进折叠
+    n = len(lines)
+    for i in range(n):
+        if indents[i] is None or (i + 1) in region_starts:
+            continue
+        j = i + 1
+        while j < n and indents[j] is None:
+            j += 1
+        if j >= n or indents[j] <= indents[i]:
+            continue
+        k = j
+        while k < n and (indents[k] is None or indents[k] > indents[i]):
+            k += 1
+        ranges.append({"start": i + 1, "end": k, "kind": "indent", "name": "",
+                       "preview": lines[i].strip()[:120]})
+    ranges.sort(key=lambda r: (r["start"], -r["end"]))
+    for r in ranges:
+        r["level"] = 1 + sum(1 for o in ranges if o is not r
+                             and o["start"] <= r["start"] <= o["end"]
+                             and (o["start"] < r["start"] or o["end"] > r["end"]))
+    # 字段顺序稳定：start/end/level/kind/name/preview
+    ranges = [{"start": r["start"], "end": r["end"], "level": r["level"],
+               "kind": r["kind"], "name": r["name"], "preview": r["preview"]}
+              for r in ranges]
+    return FoldRanges(ranges, warnings)
+
+
+def _as_range_list(ranges):
+    if isinstance(ranges, dict):  # 兼容 {"ranges": [...], "warnings": [...]}
+        return list(ranges.get("ranges", []))
+    return list(ranges)
+
+
+def fold_at(ranges, line: int):
+    """光标行所在的最内层折叠区（学 VS Code Ctrl+Shift+[ 折叠当前区）；无则 None。"""
+    hits = [r for r in _as_range_list(ranges) if r["start"] <= line <= r["end"]]
+    if not hits:
+        return None
+    return min(hits, key=lambda r: (r["end"] - r["start"], -r.get("level", 1)))
+
+
+def fold_level(ranges, level: int):
+    """只保留指定层级的折叠区（学 VS Code Ctrl+K Ctrl+2 折叠第 2 级）。"""
+    if level < 1:
+        raise ValueError("level 至少为 1")
+    return [r for r in _as_range_list(ranges) if r.get("level", 1) == level]
+
+
+def collapsed_view(text: str, ranges_to_fold):
+    """折叠后预览文本（不改原文件）：折叠区只留首行 + … 占位并标注隐藏行数。
+    嵌套/重叠折叠区只折最外层（内层已随外层隐藏）。"""
+    lines = text.splitlines()
+    chosen, hidden_until = [], 0
+    for r in sorted(_as_range_list(ranges_to_fold), key=lambda x: (x["start"], -x["end"])):
+        if r["end"] <= r["start"] or r["start"] < 1 or r["start"] > len(lines):
+            continue
+        if r["start"] <= hidden_until:
+            continue
+        chosen.append(r)
+        hidden_until = r["end"]
+    if not chosen:
+        return text
+    by_start = {r["start"]: r for r in chosen}
+    out, i = [], 1
+    while i <= len(lines):
+        r = by_start.get(i)
+        if r:
+            out.append(f"{lines[i - 1]} …（隐藏 {r['end'] - r['start']} 行）")
+            i = r["end"] + 1
+        else:
+            out.append(lines[i - 1]); i += 1
+    return "\n".join(out) + ("\n" if text.endswith("\n") else "")
+
+
+# ---------------- 折叠状态（纯函数，GUI elide 渲染与测试共用） ----------------
+# 口径（学 VS Code，见 RESEARCH 2026-12-29 轮）：折叠只是视图状态，
+# 用 (start, end) 元组集合表示已折叠区，绝不改文件文本、不进保存内容。
+# 嵌套口径：外层展开时内层折叠状态保留（不重置），再次折外层/展外层后
+# 内层仍按原状态显示；只有 unfold_all / 递归展开才清内层。
+# 编辑口径：文本变化后按新内容重算 ranges，prune_folded 清除失效折叠
+# （start/end 不再对应任何折叠区的），不崩、不误藏新文本。
+
+def fold_key(r):
+    return (r["start"], r["end"])
+
+
+def prune_folded(ranges, folded):
+    """只保留仍对应现有折叠区的折叠键（编辑/重载后清失效折叠）。"""
+    valid = {fold_key(r) for r in _as_range_list(ranges)}
+    return {tuple(k) for k in (folded or ()) if tuple(k) in valid}
+
+
+def folded_ranges(ranges, folded):
+    """已折叠区列表（按 start 排序），失效键自动忽略。"""
+    keep = prune_folded(ranges, folded)
+    return sorted((r for r in _as_range_list(ranges) if fold_key(r) in keep),
+                  key=lambda r: (r["start"], -r["end"]))
+
+
+def _descendants(ranges, target):
+    return [r for r in _as_range_list(ranges)
+            if target["start"] <= r["start"] and r["end"] <= target["end"]
+            and fold_key(r) != fold_key(target)]
+
+
+def toggle_fold(ranges, folded, line: int, recursive: bool = False):
+    """切换光标行最内层折叠区（行号栏箭头点击语义）；返回 (新集合, 目标区|None)。
+    recursive=True 为 Shift+Click 语义：折叠时连内层一起折，展开时连内层一起展。
+    非递归展开外层时内层状态保留。"""
+    target = fold_at(ranges, line)
+    new = prune_folded(ranges, folded)
+    if target is None:
+        return new, None
+    keys = {fold_key(target)}
+    if recursive:
+        keys |= {fold_key(r) for r in _descendants(ranges, target)}
+    if fold_key(target) in new:
+        new -= keys
+    else:
+        new |= keys
+    return new, target
+
+
+def fold_current(ranges, folded, line: int):
+    """折叠光标处最内层尚未折叠的区（Ctrl+Shift+[）；已折则向外层推进。
+    返回 (新集合, 目标区|None)。"""
+    new = prune_folded(ranges, folded)
+    hits = [r for r in _as_range_list(ranges)
+            if r["start"] <= line <= r["end"] and fold_key(r) not in new]
+    if not hits:
+        return new, None
+    target = min(hits, key=lambda r: (r["end"] - r["start"], -r.get("level", 1)))
+    new.add(fold_key(target))
+    return new, target
+
+
+def unfold_current(ranges, folded, line: int):
+    """展开光标处最内层已折叠区（Ctrl+Shift+]），内层状态保留。
+    返回 (新集合, 目标区|None)。"""
+    new = prune_folded(ranges, folded)
+    hits = [r for r in folded_ranges(ranges, new) if r["start"] <= line <= r["end"]]
+    if not hits:
+        return new, None
+    target = min(hits, key=lambda r: (r["end"] - r["start"], -r.get("level", 1)))
+    new.discard(fold_key(target))
+    return new, target
+
+
+def fold_all(ranges, folded=None):
+    """全部折叠（Ctrl+K Ctrl+0 语义）：所有折叠区都进集合。"""
+    return {fold_key(r) for r in _as_range_list(ranges)}
+
+
+def unfold_all(ranges=None, folded=None):
+    """全部展开（Ctrl+K Ctrl+J 语义）。"""
+    return set()
+
+
+def fold_to_level(ranges, folded, level: int):
+    """折叠到层级 level（Ctrl+K Ctrl+1..7 语义）：level 及更深层全部折叠，
+    更浅层展开；替换当前集合，结果可预测。level=1 即只见顶层首行。"""
+    if level < 1:
+        raise ValueError("level 至少为 1")
+    return {fold_key(r) for r in _as_range_list(ranges) if r.get("level", 1) >= level}
+
+
+def fold_regions_only(ranges, folded=None):
+    """只折叠 #region 标记区（Ctrl+K Ctrl+8 语义）：已有缩进折叠不动。"""
+    new = prune_folded(ranges, folded)
+    new |= {fold_key(r) for r in _as_range_list(ranges) if r.get("kind") == "region"}
+    return new
+
+
+def unfold_regions_only(ranges, folded=None):
+    """只展开 #region 标记区（Ctrl+K Ctrl+9 语义）：缩进折叠保留。"""
+    region_keys = {fold_key(r) for r in _as_range_list(ranges) if r.get("kind") == "region"}
+    return prune_folded(ranges, folded) - region_keys
+
+
+def hidden_lines(ranges, folded):
+    """被折叠隐藏的行号集合（折叠首行不隐藏，start+1..end 隐藏）。"""
+    out = set()
+    for r in folded_ranges(ranges, folded):
+        out.update(range(r["start"] + 1, r["end"] + 1))
+    return out
+
+
+def visible_lines(total_lines: int, ranges, folded):
+    """折叠后仍可见的行号列表（1 起，含各折叠区首行）。"""
+    hidden = hidden_lines(ranges, folded)
+    return [i for i in range(1, max(0, total_lines) + 1) if i not in hidden]
+
+
+def reveal_line(ranges, folded, line: int):
+    """查找/跳转到被折叠隐藏的行时，展开所有遮住它的折叠区（首行本身不算遮住）。
+    返回 (新集合, 被展开的区列表)。"""
+    new = prune_folded(ranges, folded)
+    revealed = [r for r in folded_ranges(ranges, new) if r["start"] < line <= r["end"]]
+    for r in revealed:
+        new.discard(fold_key(r))
+    return new, revealed
 
 
 # ---------------- 最近文件 / 设置 ----------------
