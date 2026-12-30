@@ -207,3 +207,440 @@ class TestV110(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestLineOpsSession(unittest.TestCase):
+    def test_duplicate_delete_move_bounds(self):
+        from editorcore.core import duplicate_lines, delete_lines, move_lines
+        self.assertEqual(duplicate_lines("a\nb\n",2),("a\nb\nb\n",3,3))
+        self.assertEqual(delete_lines("a\nb\n",1),("b\n",1,1))
+        self.assertEqual(move_lines("a\nb\n",1,1,-1),("a\nb\n",1,1))
+        self.assertEqual(move_lines("a\nb\nc\n",1,2,1)[0],"c\na\nb\n")
+    def test_comment_toggle_indent_blank(self):
+        from editorcore.core import toggle_comment
+        t,_ ,_=toggle_comment("x=1\n\n  y=2\n",1,3,"python")
+        self.assertEqual(t,"# x=1\n\n  # y=2\n")
+        self.assertEqual(toggle_comment(t,1,3,"python")[0],"x=1\n\n  y=2\n")
+        self.assertEqual(toggle_comment("hi\n",1,1,"markdown")[0],"hi\n")
+    def test_join_sort_dedupe_tidy(self):
+        from editorcore.core import join_lines, sort_lines, dedupe_lines, tidy_text
+        self.assertEqual(join_lines("  hello \n world\n",1)[0],"  hello world\n")
+        self.assertEqual(sort_lines("b\nA\n",1,2)[0],"A\nb\n")
+        self.assertEqual(dedupe_lines("a\nb\na\n",1,3)[0],"a\nb\n")
+        self.assertEqual(tidy_text("a  \nb\t\n\n\n"),"a\nb\n")
+        self.assertEqual(tidy_text(""),"")
+    def test_bookmarks_wrap(self):
+        from editorcore.core import Bookmarks
+        b=Bookmarks(); b.toggle(3); b.toggle(9)
+        self.assertEqual((b.next(3),b.next(9),b.prev(3)),(9,3,9))
+        b.toggle(3); self.assertEqual(b.lines,{9})
+    def test_session_roundtrip_skips_missing(self):
+        from editorcore.core import save_session, load_session
+        with tempfile.TemporaryDirectory() as td:
+            f=Path(td)/"a.py"; f.write_text("x=1\n")
+            cfg=Path(td)/"s.json"
+            save_session(cfg,[{"path":str(f),"line":1,"col":2},{"path":str(Path(td)/"gone.py")}],0,td)
+            sess=load_session(cfg)
+            self.assertEqual(len(sess["tabs"]),1); self.assertEqual(sess["folder"],td)
+            self.assertEqual(load_session(Path(td)/"nope.json")["tabs"],[])
+    def test_commands_include_line_ops(self):
+        from editorcore.core import search_commands
+        self.assertTrue(search_commands("书签")); self.assertTrue(search_commands("复制当前行"))
+
+
+class TestStickyContext(unittest.TestCase):
+    def test_nested_scope_chain_and_top_level(self):
+        from editorcore.core import sticky_context
+        code = "class A:\n    def m(self):\n        x = 1\n        return x\n\ny = 2\n"
+        ctx = sticky_context(code, 4, "python")
+        self.assertEqual([c["name"] for c in ctx], ["A", "m"])
+        self.assertEqual(sticky_context(code, 6, "python"), [])
+        self.assertEqual([c["name"] for c in sticky_context(code, 4, "python", max_lines=1)], ["m"])
+    def test_markdown_headings(self):
+        from editorcore.core import sticky_context
+        md = "# 一\n正文\n## 二\n内容\n# 三\n尾\n"
+        self.assertEqual([c["name"] for c in sticky_context(md, 4, "markdown")], ["一", "二"])
+        self.assertEqual([c["name"] for c in sticky_context(md, 6, "markdown")], ["三"])
+
+
+class TestMultiSelection(Base):
+    T = "cat category cat Cat cat\n"  # 整词+敏感: cat 在 0,13,21；category/Cat 不算
+
+    def test_occurrences_whole_word_vs_literal_and_case(self):
+        from editorcore.core import find_occurrences
+        self.assertEqual(find_occurrences(self.T, "cat"), [(0, 3), (13, 16), (21, 24)])
+        # 字面口径会误选 category 内的 cat——这正是整词默认要防的
+        self.assertEqual(len(find_occurrences(self.T, "cat", whole_word=False)), 4)
+        self.assertEqual(len(find_occurrences(self.T, "cat", case_sensitive=False)), 4)
+        self.assertEqual(find_occurrences(self.T, ""), [])
+        self.assertEqual(find_occurrences("a_cat cat2 _cat cat", "cat"), [(16, 19)])
+        # 汉字属 Unicode \w：紧贴汉字的 cat 不算整词（已知口径，需 --literal）
+        self.assertEqual(find_occurrences("猫cat狗 cat", "cat"), [(6, 9)])
+
+    def test_word_at(self):
+        from editorcore.core import word_at
+        self.assertEqual(word_at("hi cat bye", 4), (3, 6, "cat"))   # 词内
+        self.assertEqual(word_at("hi cat bye", 6), (3, 6, "cat"))   # 紧贴词尾
+        self.assertIsNone(word_at("hi  bye", 3))
+
+    def test_select_next_stepwise_and_wrap(self):
+        from editorcore.core import select_next_occurrence
+        sels = select_next_occurrence(self.T, cursor=1)        # 先选光标处词
+        self.assertEqual(sels, [(0, 3)])
+        sels = select_next_occurrence(self.T, sels)
+        self.assertEqual(sels, [(0, 3), (13, 16)])
+        sels = select_next_occurrence(self.T, sels)
+        self.assertEqual(sels, [(0, 3), (13, 16), (21, 24)])
+        self.assertEqual(select_next_occurrence(self.T, sels), sels)  # 全选后不再加
+        # 从中间开始：加到文末后回绕补文首
+        sels = select_next_occurrence(self.T, [(13, 16)])
+        sels = select_next_occurrence(self.T, sels)
+        self.assertEqual(sels, [(13, 16), (21, 24), (0, 3)])
+        self.assertEqual(select_next_occurrence(self.T, sels), sels)
+        self.assertEqual(select_next_occurrence("no match", cursor=0, query="cat"), [])
+
+    def test_skip_occurrence(self):
+        from editorcore.core import skip_occurrence
+        # 已选前两处，跳过最近一处 -> 换成第三处，第一处保留
+        self.assertEqual(skip_occurrence(self.T, [(0, 3), (13, 16)]), [(0, 3), (21, 24)])
+        # 跳过最后一处回绕到第一处
+        self.assertEqual(skip_occurrence(self.T, [(21, 24)]), [(0, 3)])
+        # 唯一出现跳不掉，原样返回
+        self.assertEqual(skip_occurrence("only cat here", [(5, 8)]), [(5, 8)])
+        self.assertEqual(skip_occurrence(self.T, []), [])
+
+    def test_select_all_and_remove_last(self):
+        from editorcore.core import select_all_occurrences, remove_last_selection
+        self.assertEqual(select_all_occurrences(self.T, "cat"), [(0, 3), (13, 16), (21, 24)])
+        self.assertEqual(select_all_occurrences(self.T, cursor=14), [(0, 3), (13, 16), (21, 24)])
+        self.assertEqual(select_all_occurrences(self.T, "dog"), [])
+        self.assertEqual(remove_last_selection([(0, 3), (13, 16)]), [(0, 3)])
+        self.assertEqual(remove_last_selection([]), [])
+
+    def test_normalize_dedupe_merge_intersecting(self):
+        from editorcore.core import normalize_selections
+        self.assertEqual(normalize_selections([(5, 9), (0, 3), (0, 3), (2, 6)]), [(0, 9)])
+        self.assertEqual(normalize_selections([(0, 3), (3, 6)]), [(0, 3), (3, 6)])  # 相接不合并
+        self.assertEqual(normalize_selections([(2, 2), (2, 2), (0, 5)]), [(0, 5)])
+        with self.assertRaises(ValueError):
+            normalize_selections([(3, 2)])
+        with self.assertRaises(ValueError):
+            normalize_selections([(0, 99)], text_len=10)
+
+    def test_apply_to_selections_offsets_insert_callable(self):
+        from editorcore.core import apply_to_selections, select_all_occurrences
+        sels = select_all_occurrences(self.T, "cat")
+        new, new_sels = apply_to_selections(self.T, sels, "elephant")  # 变长，偏移须正确
+        self.assertEqual(new, "elephant category elephant Cat elephant\n")
+        self.assertEqual([new[s:e] for s, e in new_sels], ["elephant"] * 3)
+        new2, _ = apply_to_selections(self.T, sels, "")                # 删除
+        self.assertEqual(new2, " category  Cat \n")
+        new3, sels3 = apply_to_selections("ab cd", [(0, 0), (3, 3)], "> ")  # 零宽=插入
+        self.assertEqual(new3, "> ab > cd")
+        self.assertEqual(sels3, [(0, 2), (5, 7)])
+        new4, _ = apply_to_selections("a b", [(0, 1), (2, 3)], lambda old, i: old.upper() + str(i))
+        self.assertEqual(new4, "A0 B1")
+        # 相交选区先合并再替换，不重复改同一段
+        self.assertEqual(apply_to_selections("abcdef", [(0, 3), (2, 5)], "X")[0], "Xf")
+        with self.assertRaises(ValueError):
+            apply_to_selections("abc", [(0, 9)], "x")
+
+    def test_partial_selection_falls_back_to_literal(self):
+        from editorcore.core import select_next_occurrence
+        # 只选了半个词 ca：整词口径匹配不上自己，自动退字面找下一个 ca（含 category 内）
+        self.assertEqual(select_next_occurrence(self.T, [(0, 2)]), [(0, 2), (4, 6)])
+
+    def test_cli_multi_preview_then_apply_preserves_encoding(self):
+        p = self.root / "旧.txt"
+        p.write_bytes("中文猫 cat category cat\n".encode("gb18030"))  # 含中文才识别为 GB18030
+        self.assertEqual(cli_main(["multi", str(p), "cat"]), 0)
+        self.assertEqual(cli_main(["multi", str(p), "cat", "--replace", "dog"]), 0)
+        self.assertIn("cat", p.read_bytes().decode("gb18030"))  # 预览不写盘
+        # --limit 1 只改第一处；--skip 跳过序号
+        self.assertEqual(cli_main(["multi", str(p), "cat", "--replace", "dog",
+                                   "--limit", "1", "--apply"]), 0)
+        self.assertEqual(p.read_bytes().decode("gb18030"), "中文猫 dog category cat\n")
+        self.assertEqual(cli_main(["multi", str(p), "cat", "--replace", "dog",
+                                   "--skip", "1", "--apply"]), 0)
+        self.assertEqual(p.read_bytes().decode("gb18030"), "中文猫 dog category cat\n")  # 唯一 cat 被跳过
+        self.assertEqual(cli_main(["multi", str(p), "cat", "--apply"]), 2)  # 无 --replace 不许 apply
+        self.assertEqual(cli_main(["multi", str(p), "cat", "--literal", "--replace", "x"]), 0)
+
+    def test_commands_include_select_next_word(self):
+        self.assertTrue(any(a == "select_next_word" for _n, a, _s in search_commands("同词")))
+
+
+class TestFolding(Base):
+    T = "def a():\n    if x:\n        y = 1\n    return y\ndef b():\n    pass\n"
+
+    def test_indent_nesting_levels(self):
+        from editorcore.core import fold_ranges
+        r = fold_ranges(self.T)
+        self.assertEqual([(x["start"], x["end"], x["level"], x["kind"]) for x in r],
+                         [(1, 4, 1, "indent"), (2, 3, 2, "indent"), (5, 6, 1, "indent")])
+        self.assertEqual(r[0]["preview"], "def a():")
+        self.assertEqual(r.warnings, [])
+
+    def test_blank_lines_do_not_break_fold(self):
+        from editorcore.core import fold_ranges
+        r = fold_ranges("def a():\n    y = 1\n\n    z = 2\ntop = 3\n")
+        self.assertEqual([(x["start"], x["end"]) for x in r], [(1, 4)])
+
+    def test_tab_indent_and_tab_width(self):
+        from editorcore.core import fold_ranges
+        r = fold_ranges("def a():\n\tif x:\n\t\ty = 1\n\treturn y\n")
+        self.assertEqual([(x["start"], x["end"], x["level"]) for x in r],
+                         [(1, 4, 1), (2, 3, 2)])
+        with self.assertRaises(ValueError):
+            fold_ranges("x\n", tab_width=0)
+
+    def test_region_four_syntaxes_with_names(self):
+        from editorcore.core import fold_ranges
+        cases = [
+            "#region 工具函数\nx = 1\n#endregion\n",
+            "//#region JS区\nlet x = 1;\n//#endregion\n",
+            "/*#region 样式*/\na { color: red; }\n/*#endregion*/\n",
+            "<!-- #region 头部 -->\n<div>hi</div>\n<!-- #endregion -->\n",
+            "// #region 带空格\nlet y = 2;\n// #endregion\n",
+        ]
+        for text in cases:
+            r = fold_ranges(text)
+            regs = [x for x in r if x["kind"] == "region"]
+            self.assertEqual(len(regs), 1, text)
+            self.assertEqual((regs[0]["start"], regs[0]["end"], regs[0]["level"]), (1, 3, 1))
+            self.assertTrue(regs[0]["name"], text)
+            self.assertEqual(r.warnings, [])
+
+    def test_region_nested_and_name_kept_over_indent(self):
+        from editorcore.core import fold_ranges
+        r = fold_ranges("#region 外层\n    x = 1\n    #region 内层\n    y = 2\n"
+                        "    #endregion\n#endregion\n")
+        regs = [x for x in r if x["kind"] == "region"]
+        self.assertEqual([(x["start"], x["end"], x["name"]) for x in regs],
+                         [(1, 6, "外层"), (3, 5, "内层")])
+        self.assertEqual(regs[1]["level"], 2)
+        # region 起始行不重复产生缩进折叠区
+        self.assertFalse(any(x["kind"] == "indent" and x["start"] == 1 for x in r))
+
+    def test_unclosed_region_warns_no_range_and_extra_endregion(self):
+        from editorcore.core import fold_ranges
+        r = fold_ranges("#region 没关门\nx = 1\ny = 2\n")
+        self.assertEqual([x for x in r if x["kind"] == "region"], [])
+        self.assertEqual([(w["line"], w["kind"]) for w in r.warnings],
+                         [(1, "unclosed_region")])
+        self.assertIn("第1行", r.warnings[0]["message"])
+        r2 = fold_ranges("x = 1\n#endregion\n")
+        self.assertEqual([(w["line"], w["kind"]) for w in r2.warnings],
+                         [(2, "unmatched_endregion")])
+
+    def test_fold_at_innermost(self):
+        from editorcore.core import fold_ranges, fold_at
+        r = fold_ranges(self.T)
+        self.assertEqual(fold_at(r, 3)["start"], 2)   # 最内层 if
+        self.assertEqual(fold_at(r, 4)["start"], 1)   # 只在 def 内
+        self.assertEqual(fold_at(r, 1)["start"], 1)   # 折叠首行本身
+        self.assertIsNone(fold_at(r, 99))
+        self.assertIsNone(fold_at([], 1))
+
+    def test_fold_level(self):
+        from editorcore.core import fold_ranges, fold_level
+        r = fold_ranges(self.T)
+        self.assertEqual([x["start"] for x in fold_level(r, 1)], [1, 5])
+        self.assertEqual([x["start"] for x in fold_level(r, 2)], [2])
+        self.assertEqual(fold_level(r, 9), [])
+        with self.assertRaises(ValueError):
+            fold_level(r, 0)
+
+    def test_collapsed_view_hidden_counts(self):
+        from editorcore.core import fold_ranges, fold_level, collapsed_view
+        r = fold_ranges(self.T)
+        self.assertEqual(collapsed_view(self.T, r),
+                         "def a(): …（隐藏 3 行）\ndef b(): …（隐藏 1 行）\n")
+        # 只折第 2 级：def a 展开、if 折叠
+        self.assertEqual(collapsed_view(self.T, fold_level(r, 2)),
+                         "def a():\n    if x: …（隐藏 1 行）\n    return y\n"
+                         "def b():\n    pass\n")
+        self.assertEqual(collapsed_view(self.T, []), self.T)  # 不折=原文
+
+    def test_empty_and_no_folds(self):
+        from editorcore.core import fold_ranges, collapsed_view
+        self.assertEqual(list(fold_ranges("")), [])
+        self.assertEqual(fold_ranges("").warnings, [])
+        self.assertEqual(list(fold_ranges("a = 1\nb = 2\n")), [])
+        self.assertEqual(collapsed_view("", []), "")
+
+    def test_cli_folds_modes_and_encoding(self):
+        import contextlib, io, json as _json
+        p = self.w("a.py", "#region 工具\ndef a():\n    if x:\n        y = 1\n"
+                           "    return y\n#endregion\n#region 未闭合\nz = 3\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli_main(["folds", str(p)]), 0)
+        s = out.getvalue()
+        self.assertIn("警告", s); self.assertIn("第7行", s)
+        self.assertIn("region「工具」", s)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli_main(["folds", str(p), "--json", "--collapsed"]), 0)
+        payload = _json.loads(out.getvalue())
+        self.assertEqual(payload["warnings"][0]["line"], 7)
+        self.assertIn("隐藏", payload["collapsed"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli_main(["folds", str(p), "--at", "4", "--collapsed"]), 0)
+            self.assertEqual(cli_main(["folds", str(p), "--level", "2"]), 0)
+        self.assertIn("折叠预览", out.getvalue())
+        self.assertEqual(cli_main(["folds", str(p), "--level", "0"]), 2)
+        # GB18030 中文文件走现有编码识别，不乱码
+        p2 = self.root / "旧.py"
+        p2.write_bytes("# 中文注释\ndef a():\n    return '你好'\n".encode("gb18030"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli_main(["folds", str(p2), "--collapsed"]), 0)
+        self.assertIn("def a(): …（隐藏 1 行）", out.getvalue())
+
+
+class TestFoldState(Base):
+    """折叠状态纯函数（2026-12-29 轮：GUI elide 渲染的状态层）。"""
+    T = ("#region 区\ndef a():\n    if x:\n        y = 1\n    return y\n"
+         "def b():\n    pass\n#endregion\n")  # region1-8/def2-5/if3-4/def6-7
+
+    def ranges(self):
+        from editorcore.core import fold_ranges
+        return fold_ranges(self.T)
+
+    def test_toggle_innermost_and_recursive(self):
+        from editorcore.core import toggle_fold
+        r = self.ranges()
+        folded, target = toggle_fold(r, set(), 4)   # 光标在 y 行 → 最内层 if
+        self.assertEqual((target["start"], target["end"]), (3, 4))
+        self.assertEqual(folded, {(3, 4)})
+        folded, _ = toggle_fold(r, folded, 3)       # 再切首行 → 展开
+        self.assertEqual(folded, set())
+        # Shift 递归：折 region 连内层一起折，递归展开全清
+        folded, target = toggle_fold(r, set(), 1, recursive=True)
+        self.assertEqual(folded, {(1, 8), (2, 5), (3, 4), (6, 7)})
+        folded, _ = toggle_fold(r, folded, 1, recursive=True)
+        self.assertEqual(folded, set())
+        self.assertEqual(toggle_fold(r, set(), 99), (set(), None))
+
+    def test_nested_outer_unfold_keeps_inner(self):
+        from editorcore.core import toggle_fold, visible_lines
+        r = self.ranges()
+        folded, _ = toggle_fold(r, set(), 3)        # 折 if
+        folded, _ = toggle_fold(r, folded, 2)       # 折 def a
+        self.assertEqual(folded, {(3, 4), (2, 5)})
+        folded, _ = toggle_fold(r, folded, 2)       # 展 def a，内层 if 保留
+        self.assertEqual(folded, {(3, 4)})
+        self.assertEqual(visible_lines(8, r, folded), [1, 2, 3, 5, 6, 7, 8])
+
+    def test_fold_current_advances_outward_unfold_current(self):
+        from editorcore.core import fold_current, unfold_current
+        r = self.ranges()
+        folded, t1 = fold_current(r, set(), 3)
+        self.assertEqual((t1["start"], folded), (3, {(3, 4)}))
+        folded, t2 = fold_current(r, folded, 3)     # if 已折 → 向外折 def a
+        self.assertEqual(t2["start"], 2)
+        folded, t3 = unfold_current(r, folded, 2)   # 展最内层已折（def a）
+        self.assertEqual((t3["start"], folded), (2, {(3, 4)}))
+        self.assertEqual(unfold_current(r, set(), 3), (set(), None))
+
+    def test_fold_all_unfold_all_level_regions(self):
+        from editorcore.core import (fold_all, unfold_all, fold_to_level,
+                                     fold_regions_only, unfold_regions_only)
+        r = self.ranges()
+        self.assertEqual(fold_all(r), {(1, 8), (2, 5), (3, 4), (6, 7)})
+        self.assertEqual(unfold_all(r, fold_all(r)), set())
+        # 折到层级2：level>=2 折（def/if），region(level1) 展开
+        self.assertEqual(fold_to_level(r, fold_all(r), 2), {(2, 5), (3, 4), (6, 7)})
+        self.assertEqual(fold_to_level(r, set(), 1), fold_all(r))
+        with self.assertRaises(ValueError):
+            fold_to_level(r, set(), 0)
+        # 只折 regions 不动已有缩进折叠；只展 regions 保留缩进折叠
+        self.assertEqual(fold_regions_only(r, {(3, 4)}), {(3, 4), (1, 8)})
+        self.assertEqual(unfold_regions_only(r, {(3, 4), (1, 8)}), {(3, 4)})
+
+    def test_visible_and_hidden_lines(self):
+        from editorcore.core import visible_lines, hidden_lines, fold_all
+        r = self.ranges()
+        self.assertEqual(hidden_lines(r, {(2, 5)}), {3, 4, 5})
+        self.assertEqual(visible_lines(8, r, {(2, 5)}), [1, 2, 6, 7, 8])
+        self.assertEqual(visible_lines(8, r, fold_all(r)), [1])
+        self.assertEqual(visible_lines(8, r, set()), list(range(1, 9)))
+        self.assertEqual(visible_lines(0, r, set()), [])
+
+    def test_prune_stale_after_edit_and_reveal(self):
+        from editorcore.core import fold_ranges, prune_folded, reveal_line
+        r = self.ranges()
+        # 编辑后文本变了：旧键 (2,5)/(9,9) 失效自动清除，不误藏
+        r2 = fold_ranges("def a():\n    pass\n")
+        self.assertEqual(prune_folded(r2, {(2, 5), (9, 9), (1, 2)}), {(1, 2)})
+        self.assertEqual(prune_folded(r, None), set())
+        # 跳转到被折行：展开遮住它的区，首行本身不算遮住
+        new, revealed = reveal_line(r, {(1, 8), (2, 5), (3, 4)}, 4)
+        self.assertEqual(new, set())
+        self.assertEqual([x["start"] for x in revealed], [1, 2, 3])
+        new, revealed = reveal_line(r, {(2, 5)}, 2)
+        self.assertEqual((new, revealed), ({(2, 5)}, []))
+
+    def test_folding_never_changes_saved_content(self):
+        import hashlib
+        from editorcore.core import fold_all, fold_to_level
+        p = self.w("a.py", self.T)
+        doc = open_file(p)
+        before = hashlib.sha256(p.read_bytes()).hexdigest()
+        r = self.ranges()
+        _ = fold_all(r); _ = fold_to_level(r, set(), 2)  # 折叠只是状态集合
+        save_file(doc)                                    # 文本未被折叠触碰
+        self.assertEqual(hashlib.sha256(p.read_bytes()).hexdigest(), before)
+        self.assertEqual(p.read_text(encoding="utf-8"), self.T)
+
+    def test_commands_include_fold_actions(self):
+        actions = {a for _n, a, _s in search_commands("折叠")}
+        self.assertTrue({"fold_current", "fold_all", "fold_level_2"} <= actions)
+        self.assertTrue(any(a == "fold_regions" for _n, a, _s in search_commands("region")))
+
+
+class TestStickyBar(Base):
+    CODE = "class A:\n    def m(self):\n        x = 1\n        return x\n\ny = 2\n"
+
+    def test_bar_items_outer_first_and_top_level_empty(self):
+        from editorcore.core import sticky_bar_items
+        items = sticky_bar_items(self.CODE, 4, "python")
+        self.assertEqual([i["label"] for i in items], ["class A:", "def m(self):"])
+        self.assertEqual([i["line"] for i in items], [1, 2])
+        self.assertEqual([i["depth"] for i in items], [0, 1])
+        self.assertEqual(sticky_bar_items(self.CODE, 6, "python"), [])  # 顶层→GUI 隐藏栏
+
+    def test_bar_disabled_returns_empty(self):
+        from editorcore.core import sticky_bar_items
+        self.assertEqual(sticky_bar_items(self.CODE, 4, "python", enabled=False), [])
+
+    def test_bar_max_five_keeps_innermost(self):
+        from editorcore.core import sticky_bar_items
+        code = "".join("    " * i + f"def f{i}():\n" for i in range(7)) + "    " * 7 + "pass\n"
+        items = sticky_bar_items(code, 8, "python")
+        self.assertEqual(len(items), 5)
+        self.assertEqual(items[-1]["name"], "f6")   # 最内层保留
+        self.assertEqual(items[0]["name"], "f2")    # 外层超出截掉
+
+    def test_truncate_label_long_line(self):
+        from editorcore.core import sticky_bar_items, truncate_label
+        self.assertEqual(truncate_label("x" * 100), "x" * 59 + "…")
+        self.assertEqual(truncate_label("  a   b  "), "a b")
+        code = "def " + "f" * 100 + "():\n    pass\n"
+        items = sticky_bar_items(code, 2, "python")
+        self.assertLessEqual(len(items[0]["label"]), 60)
+        self.assertTrue(items[0]["label"].endswith("…"))
+
+    def test_sticky_setting_persists_in_session(self):
+        from editorcore.core import save_session, load_session
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "s.json"
+            save_session(cfg, [], 0, None, settings={"sticky_scroll": False})
+            self.assertEqual(load_session(cfg)["settings"], {"sticky_scroll": False})
+            save_session(cfg, [], 0, None)  # 旧口径无 settings 不崩
+            self.assertEqual(load_session(cfg)["settings"], {})
+            self.assertEqual(load_session(Path(td) / "nope.json")["settings"], {})
+
+    def test_commands_include_sticky_toggle(self):
+        self.assertTrue(any(a == "toggle_sticky" for _n, a, _s in search_commands("粘性")))
